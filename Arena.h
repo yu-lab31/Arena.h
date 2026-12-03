@@ -2,7 +2,6 @@
 #define ARENA_H__
 
 #include <assert.h>
-#include <bits/pthreadtypes.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -11,11 +10,17 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
 #define ARN_ERRNO int
+#define ARN_TRAP(evar, eval)                                                   \
+    do {                                                                       \
+        evar = (eval);                                                         \
+        goto eocf;                                                             \
+    } while (0)
 
 typedef atomic_uint_fast8_t arena_atomic_bitmap_t;
 typedef uint_fast8_t arena_bitmap_t;
@@ -109,6 +114,16 @@ static inline ARN_ERRNO arena_name_memory_space(void *start, size_t length,
 #define ARN_THD_STK_MAXIMUM_LOC_POINTER_NUM                                    \
     (ARN_THD_STK_MAXIMUM_LOC_POINTER_SZ / ARN_POINTER_SZ)
 
+#define ARN_BLOCK_SZ ((size_t)1 << 19) // 512K (Bytes)
+#define ARN_BLOCK_HEADER_SZ (ARN_BLOCK_SZ >> 7)
+#define ARN_BLOCK_CAP (ARN_BLOCK_SZ - ARN_BLOCK_HEADER_SZ)
+
+#define ARN_NORMAL_HEAP_ADDR ((void *)((size_t)arena_memory + ARN_STK_SZ))
+
+#define ARN_NORMAL_HEAP_SZ ((size_t)1 << 36) // 64G (Bytes)
+#define ARN_NORMAL_HEAP_HEADER_SZ (ARN_BLOCK_SZ << 1)
+#define ARN_NORMAL_HEAP_CAP (ARN_NORMAL_HEAP_SZ - ARN_NORMAL_HEAP_HEADER_SZ)
+
 extern void *arena_memory;
 
 static inline void arena_format_memory(void);
@@ -117,6 +132,24 @@ static inline void arena_format_memory(void);
     ((0 < tid && tid < (int)ARN_MAXIMUM_THD_NUM + 1)                           \
          ? &((ArenaStack *)arena_memory)[tid]                                  \
          : NULL)
+
+typedef uint8_t ArenaDataUnit[alignof(max_align_t)];
+#define ARN_DATA_UNIT_SZ (alignof(max_align_t))
+
+#define ARN_BLOCK_DATA_UNIT_NUM (ARN_BLOCK_CAP / ARN_DATA_UNIT_SZ)
+
+typedef struct
+{
+    arena_bitmap_t occu_flags[ARN_BLOCK_DATA_UNIT_NUM >> 3];
+    size_t next;
+} ArenaBlockHeader;
+
+typedef struct
+{
+    ArenaBlockHeader header;
+    uint8_t reserved[ARN_BLOCK_HEADER_SZ - sizeof(ArenaBlockHeader)];
+    ArenaDataUnit data[ARN_BLOCK_DATA_UNIT_NUM];
+} ArenaBlock;
 
 // ==== ARENA LAYOUT ====
 
@@ -184,6 +217,46 @@ static inline ARN_ERRNO arena_stack_accept(void *ptr, size_t size);
 static inline ArenaPointer *arena_stack_find(void *ptr, size_t frame);
 
 // ==== ARENA STACK ====
+
+// ==== ARENA HEAP NORMAL ====
+
+#define ARN_NORMAL_HEAP_BLOCK_NUM (ARN_NORMAL_HEAP_CAP / ARN_BLOCK_SZ)
+
+typedef struct
+{
+    int16_t owners[ARN_NORMAL_HEAP_BLOCK_NUM]; // arena thread ids
+    pthread_mutex_t allock;
+} ArenaNormalHeapHeader;
+
+typedef struct
+{
+    ArenaNormalHeapHeader header;
+    uint8_t reserved[ARN_NORMAL_HEAP_HEADER_SZ - sizeof(ArenaNormalHeapHeader)];
+    ArenaBlock blocks[ARN_NORMAL_HEAP_BLOCK_NUM];
+} ArenaNormalHeap;
+
+static inline void arena_format_normal_heap(void);
+
+/* Allocate one more block to specified thread, return 0/ENOMEM when success/no
+ * block left respectively. */
+static inline ARN_ERRNO arena_alloc_normal_block(int tid, size_t *pbid);
+
+static inline void *arena_alloc_normal_object(int tid, size_t size);
+/* Try to allocate unit_num of data units in specified block. */
+static inline void *arena_block_try_alloc(ArenaBlock *blk, size_t unit_num);
+
+static inline void arena_free_normal_object(void *obj, size_t size);
+static inline bool arena_is_object_normal(void *obj);
+/* To which block specified blongs, return 0 when object is not normal. */
+static inline size_t arena_object_belongs2(void *obj);
+
+/* Free all blocks allocated to the thread. */
+static inline void arena_free_normal_blocks(int tid);
+
+// ==== ARENA HEAP NORMAL ====
+
+void *arena_alloc(size_t size);
+void arena_free(ArenaPointer ptr);
 
 // ==== IMPLEMENTATION ====
 
@@ -280,6 +353,7 @@ static inline void arena_format_memory(void)
         abort(); // the program cannot run at all
 
     arena_format_stack();
+    arena_format_normal_heap();
 }
 
 static inline void arena_format_stack(void)
@@ -301,11 +375,15 @@ static inline void arena_thread_on_exit(void *unused)
 {
     (void)unused;
 
-    arena_free_tid(ARN_TID);
+    int tid = ARN_TID;
 
     // TODO: free thread pointers
+    arena_free_normal_blocks(ARN_TID);
+
     madvise(ARN_LOCATE_STK(ARN_TID), ARN_THD_STK_SZ, MADV_DONTNEED);
     p_arena_stack = NULL;
+
+    arena_free_tid(tid);
 }
 
 static inline void arena_init_thread_once(void)
@@ -354,13 +432,199 @@ static inline void arena_delete_stack_frame(size_t frame)
             ARN_FLIP_ESCAPE_FLAGS(ARN_LOC_POINTER(prev_frame_end - 1),
                                   ARN_ESC_FRM);
         } else {
-            // TODO: free memory on heap
+            arena_free(ptr);
         }
 
         frame++;
     }
 
     ARN_LP_OFFSET = prev_frame_end;
+}
+
+static inline void arena_format_normal_heap(void)
+{
+    ARN_ERRNO e;
+    static_assert(ARN_BLOCK_SZ == sizeof(ArenaBlock), "unexpected block size");
+    static_assert(ARN_NORMAL_HEAP_SZ == sizeof(ArenaNormalHeap),
+                  "unexpected normal heap size");
+
+    ArenaNormalHeap *normal = ARN_NORMAL_HEAP_ADDR;
+    ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_SZ, e,
+                          "__arena_heap_unused__");
+    ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_HEADER_SZ, e,
+                          "__arena_heap_header__");
+
+    size_t blk = (size_t)normal + ARN_NORMAL_HEAP_HEADER_SZ;
+
+    for (size_t i = 0; i < ARN_MAXIMUM_THD_NUM; i++) {
+        ARN_NAME_MEMORY_SPACE((void *)blk, ARN_BLOCK_SZ, e,
+                              "__arena_heap_thr%zu_using__", i);
+    }
+
+    (void)e;
+
+    ArenaNormalHeapHeader *h = ARN_NORMAL_HEAP_ADDR;
+    pthread_mutex_init(&h->allock, NULL);
+}
+
+static inline ARN_ERRNO arena_alloc_normal_block(int tid, size_t *pbid)
+{
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+    pthread_mutex_lock(&seg->header.allock);
+    int arena_errno;
+
+    for (size_t bid = ARN_MAXIMUM_THD_NUM; bid < ARN_NORMAL_HEAP_BLOCK_NUM;
+         bid++) {
+        if (!seg->header.owners[bid]) {
+            seg->header.owners[bid] = tid;
+            *pbid = bid;
+            ARN_TRAP(arena_errno, 0);
+        }
+    }
+    ARN_TRAP(arena_errno, ENOMEM);
+
+eocf:
+    pthread_mutex_unlock(&seg->header.allock);
+    return arena_errno;
+}
+
+static inline void *arena_alloc_normal_object(int tid, size_t size)
+{
+    if (size > ARN_BLOCK_CAP) {
+        return NULL;
+    }
+
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+
+    size_t bid = tid;
+    ArenaBlock *blk = &seg->blocks[bid];
+
+    size_t units_needed = (size + ARN_DATA_UNIT_SZ - 1) / ARN_DATA_UNIT_SZ;
+    units_needed += units_needed ? 0 : 1;
+
+    void *addr = NULL;
+    while (!(addr = arena_block_try_alloc(blk, units_needed))) {
+        if (!(bid = blk->header.next)) {
+            break;
+        }
+        blk = &seg->blocks[bid];
+    }
+    if (addr)
+        return addr;
+
+    if (arena_alloc_normal_block(tid, &bid) == ENOMEM) {
+        return NULL;
+    }
+
+    blk->header.next = bid;
+    return arena_block_try_alloc(&seg->blocks[bid], units_needed);
+}
+
+static inline void *arena_block_try_alloc(ArenaBlock *blk, size_t unit_num)
+{
+    size_t beg, end;
+    for (beg = 0; beg <= ARN_BLOCK_DATA_UNIT_NUM - unit_num; beg++) {
+        for (end = beg; end < ARN_BLOCK_DATA_UNIT_NUM; end++) {
+            arena_bitmap_t bm = blk->header.occu_flags[end >> 3];
+            arena_bitmap_t f = bm & ((arena_bitmap_t)1 << (end & 7));
+            if (f) {
+                beg = end;
+                break;
+            }
+            if (end - beg + 1 >= unit_num) {
+                end++;
+                break;
+            }
+        }
+        if (end - beg >= unit_num)
+            break;
+    }
+    if (end <= beg || end - beg < unit_num)
+        return NULL;
+
+    void *addr = &blk->data[beg];
+
+    while (beg < end) {
+        arena_bitmap_t *bm = &blk->header.occu_flags[beg >> 3];
+        arena_bitmap_t mask = (arena_bitmap_t)1 << (beg & 7);
+        *bm |= mask;
+        beg++;
+    }
+
+    return addr;
+}
+
+static inline void arena_free_normal_object(void *obj, size_t size)
+{
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+    size_t bid;
+
+    if (!(bid = arena_object_belongs2(obj))) {
+        return;
+    }
+
+    ArenaBlock *blk = &seg->blocks[bid];
+
+    size_t start = ((size_t)obj - (size_t)blk->data) / ARN_DATA_UNIT_SZ;
+
+    size_t units_needed = (size + ARN_DATA_UNIT_SZ - 1) / ARN_DATA_UNIT_SZ;
+    units_needed += units_needed ? 0 : 1;
+
+    for (size_t i = start; i < start + units_needed; i++) {
+        if (!(i & 7) && i + 7 < start + units_needed) {
+            blk->header.occu_flags[i >> 3] = 0;
+            i += 7;
+        } else {
+            blk->header.occu_flags[i >> 3] &= ~((arena_bitmap_t)1 << (i & 7));
+        }
+    }
+}
+
+static inline bool arena_is_object_normal(void *obj)
+{
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+    size_t seg_end = (size_t)seg + ARN_NORMAL_HEAP_SZ;
+
+    if ((void *)seg->blocks < obj && obj < (void *)seg_end) {
+        return true;
+    }
+
+    return false;
+}
+
+static inline size_t arena_object_belongs2(void *obj)
+{
+    if (!arena_is_object_normal(obj)) {
+        return 0;
+    }
+
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+
+    size_t offset = (size_t)obj - (size_t)seg->blocks;
+
+    return offset / ARN_BLOCK_SZ;
+}
+
+static inline void arena_free_normal_blocks(int tid)
+{
+    ArenaNormalHeap *seg = ARN_NORMAL_HEAP_ADDR;
+
+    pthread_mutex_lock(&seg->header.allock);
+
+    size_t bid = tid;
+    while (bid) {
+        if (bid != (size_t)tid) {
+            seg->header.owners[bid] = 0;
+        }
+
+        ArenaBlock *blk = &seg->blocks[bid];
+        bid = blk->header.next;
+
+        memset(blk, 0, ARN_BLOCK_HEADER_SZ);
+        madvise(blk, ARN_BLOCK_SZ, MADV_DONTNEED);
+    }
+
+    pthread_mutex_unlock(&seg->header.allock);
 }
 
 // ==== IMPLEMENTATION ====
@@ -374,6 +638,33 @@ pthread_key_t arena_thread_key;
 _Thread_local ArenaStack *p_arena_stack = NULL;
 
 void *arena_memory = NULL;
+
+void *arena_alloc(size_t size)
+{
+    void *res;
+    if (size <= ARN_BLOCK_CAP) {
+        res = arena_alloc_normal_object(ARN_TID, size);
+    } else {
+        assert(0); // TODO: for huge objects
+    }
+
+    if (res)
+        arena_stack_accept(res, size);
+
+    return res;
+}
+
+void arena_free(ArenaPointer ptr)
+{
+    if (!ptr.addr)
+        return;
+    if (arena_is_object_normal(ptr.addr)) {
+        arena_free_normal_object(ptr.addr, ptr.size);
+    } else {
+        assert(0); // TODO: for huge objects
+    }
+}
+
 #endif
 
 #define WITH_ARENA                                                             \

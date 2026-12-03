@@ -27,14 +27,20 @@ arena_layout_test = executable(
 )
 
 arena_thread_test = executable(
-  'ARENA THREAD TEST (TEST)',
+  'THREAD TEST (TEST)',
   sources + ['test_cases/arena_thread/arena_thread_test.c'],
   install : false,
 )
 
 arena_stack_test = executable(
-  'ARENA STACK TEST (TEST)',
+  'STACK TEST (TEST)',
   sources + ['test_cases/arena_stack/arena_stack_test.c'],
+  install : false,
+)
+
+arena_normal_heap_test = executable(
+  'NORMAL HEAP TEST (TEST)',
+  sources + ['test_cases/arena_normal_heap/arena_normal_heap_test.c'],
   install : false,
 )
 
@@ -42,4 +48,5 @@ test('TEST POINTER', arena_pointer_test)
 test('TEST LAYOUT', arena_layout_test)
 test('TEST THREAD', arena_thread_test)
 test('TEST STACK', arena_stack_test)
+test('TEST NORMAL HEAP', arena_normal_heap_test)
 

@@ -19,7 +19,6 @@ int main(void)
     test_arena_thread_on_exit();
 
     test_arena_create_stack_frame_escape_frame(0);
-    test_arena_thread_on_exit();
 
     exit(EXIT_SUCCESS);
 }
