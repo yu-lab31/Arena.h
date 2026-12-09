@@ -92,7 +92,7 @@ static inline ARN_ERRNO arena_name_memory_space(void *start, size_t length,
     (((size_t)1 << 12) -                                                       \
      1) // 4K - 1 (maximum number of arena threads, tid 0 reserved)
 
-#define ARN_MEMORY_SZ ((size_t)1 << 37) // 128G (Bytes)
+#define ARN_MEMORY_SZ ((size_t)1 << 38) // 256G (Bytes)
 
 #define ARN_STK_SZ ((size_t)1 << 34) // 16G (Bytes)
 
@@ -150,6 +150,16 @@ typedef struct
     uint8_t reserved[ARN_BLOCK_HEADER_SZ - sizeof(ArenaBlockHeader)];
     ArenaDataUnit data[ARN_BLOCK_DATA_UNIT_NUM];
 } ArenaBlock;
+
+#define ARN_HUGE_HEAP_ADDR                                                     \
+    ((void *)((size_t)ARN_NORMAL_HEAP_ADDR + ARN_NORMAL_HEAP_SZ))
+
+#define ARN_HUGE_HEAP_SZ ((size_t)1 << 36) // 64G (Bytes)
+#define ARN_HUGE_HEAP_HEADER_SZ (ARN_BLOCK_SZ)
+#define ARN_HUGE_HEAP_CAP (ARN_HUGE_HEAP_SZ - ARN_HUGE_HEAP_HEADER_SZ)
+#define ARN_HUGE_HEAP_BLOCK_NUM (ARN_HUGE_HEAP_CAP / ARN_BLOCK_SZ)
+
+#define ARN_HUGE_OBJ_HEADER_SZ ((size_t)1 << 5) // 32 (Bytes)
 
 // ==== ARENA LAYOUT ====
 
@@ -255,6 +265,39 @@ static inline void arena_free_normal_blocks(int tid);
 
 // ==== ARENA HEAP NORMAL ====
 
+// ==== ARENA HEAP HUGE ====
+
+typedef struct
+{
+    void *prev;    // address of previous huge object's header
+    void *next;    // address of next huge object's header
+    void *brother; // header of current thread's previous huge object
+    uint64_t valid : 8;
+    uint64_t cap : 56;
+} ArenaHugeObjectHeader;
+
+typedef struct
+{
+    pthread_mutex_t allock;
+    ArenaHugeObjectHeader *first;
+    ArenaHugeObjectHeader *last;
+    ArenaHugeObjectHeader *lasts[ARN_MAXIMUM_THD_NUM + 1];
+} ArenaHugeHeapHeader;
+
+typedef struct
+{
+    ArenaHugeHeapHeader header;
+    uint8_t reserved[ARN_HUGE_HEAP_HEADER_SZ - sizeof(ArenaHugeHeapHeader)];
+    uint8_t data[ARN_BLOCK_SZ * ARN_HUGE_HEAP_BLOCK_NUM];
+} ArenaHugeHeap;
+
+static inline void arena_format_huge_heap(void);
+
+static inline void *arena_alloc_huge_obj(int tid, size_t size);
+static inline void arena_free_huge_obj(int tid, void *ptr);
+
+// ==== ARENA HEAP HUGE ====
+
 void *arena_alloc(size_t size);
 void arena_free(ArenaPointer ptr);
 
@@ -354,6 +397,7 @@ static inline void arena_format_memory(void)
 
     arena_format_stack();
     arena_format_normal_heap();
+    arena_format_huge_heap();
 }
 
 static inline void arena_format_stack(void)
@@ -369,6 +413,218 @@ static inline void arena_format_stack(void)
         if (e)
             abort(); // the program cannot run at all
     }
+}
+
+static inline void arena_format_huge_heap(void)
+{
+    static_assert(ARN_HUGE_HEAP_SZ == sizeof(ArenaHugeHeap),
+                  "bad aligned huge heap");
+    static_assert(ARN_HUGE_OBJ_HEADER_SZ == sizeof(ArenaHugeObjectHeader),
+                  "bad aligned huge object header");
+    size_t start = (size_t)arena_memory + ARN_STK_SZ + ARN_NORMAL_HEAP_SZ;
+
+    int e = 0;
+    ARN_NAME_MEMORY_SPACE((void *)start, ARN_HUGE_HEAP_SZ, e,
+                          "__arena_heap_unused__");
+    ARN_NAME_MEMORY_SPACE((void *)start, ARN_HUGE_HEAP_HEADER_SZ, e,
+                          "__arena_huge_heap_header__");
+    (void)e;
+
+    ArenaHugeHeapHeader *h = (void *)start;
+
+    pthread_mutex_init(&h->allock, NULL);
+}
+
+static inline void arena_set_huge_obj_header(ArenaHugeObjectHeader *header,
+                                             void *brother, size_t cap,
+                                             void *prev, void *next)
+{
+    header->brother = brother;
+    header->cap = cap;
+    header->prev = prev;
+    header->next = next;
+    header->valid = 1;
+}
+
+static inline size_t arena_calculate_huge_obj_actual_size(size_t size)
+{
+    size_t wrapped_size = size + ARN_HUGE_OBJ_HEADER_SZ;
+    size_t blocks_needed = wrapped_size / ARN_BLOCK_SZ;
+    blocks_needed += wrapped_size % ARN_BLOCK_SZ ? 1 : 0;
+
+    // allocate more memory to avoid reallocate frequently
+    if (blocks_needed <= ((size_t)1 << 22) / ARN_BLOCK_SZ) {
+        blocks_needed <<= 1;
+    } else if (blocks_needed <= ((size_t)1 << 32) / ARN_BLOCK_SZ) {
+        blocks_needed += blocks_needed >> 1;
+    }
+
+    return blocks_needed * ARN_BLOCK_SZ;
+}
+
+#define ARN_BROTHER_HUGE_OBJ(obj) (((ArenaHugeObjectHeader *)obj)->brother)
+
+static inline void *arena_alloc_huge_obj(int tid, size_t size)
+{
+    size = arena_calculate_huge_obj_actual_size(size);
+    if (size > ARN_HUGE_HEAP_CAP) {
+        return NULL;
+    }
+
+    ArenaHugeHeap *seg = ARN_HUGE_HEAP_ADDR;
+    void *ptr = NULL;
+    size_t heap_beg = (size_t)seg->data,
+           heap_end = heap_beg + ARN_HUGE_HEAP_CAP;
+
+    pthread_mutex_lock(&seg->header.allock);
+
+    size_t beg = heap_beg, end = beg + size;
+    ArenaHugeObjectHeader *blk = seg->header.first;
+    while (end <= heap_end) {
+        if (!blk || (size_t)blk >= end) {
+            break;
+        }
+
+        if (!blk->valid || (size_t)blk + blk->cap < beg) {
+            blk = blk->next;
+            continue;
+        }
+
+        beg = (size_t)blk + blk->cap;
+        end = beg + size;
+        blk = blk->next;
+    }
+
+    if (end > heap_end) {
+        ARN_TRAP(ptr, NULL);
+    }
+
+    memset((void *)beg, 0, ARN_HUGE_OBJ_HEADER_SZ);
+
+    for (blk = seg->header.first; blk != NULL; blk = blk->next) {
+        if ((size_t)blk < beg) {
+            if ((size_t)blk + blk->cap > beg) {
+                blk->cap = beg - (size_t)blk;
+            }
+            if ((size_t)blk + blk->cap > end) {
+                ArenaHugeObjectHeader *neo = (void *)end;
+                neo->cap = (size_t)blk + blk->cap - end;
+                neo->prev = blk;
+                neo->next = blk->next;
+                if (blk->next)
+                    ((ArenaHugeObjectHeader *)blk->next)->prev = neo;
+                blk->next = neo;
+                neo->valid = 0;
+            }
+            continue;
+        } else if ((size_t)blk < end) {
+            if ((size_t)blk + blk->cap <= end) {
+                ArenaHugeObjectHeader *prev = blk->prev;
+                ArenaHugeObjectHeader *next = blk->next;
+                if (prev)
+                    prev->next = next;
+                if (next)
+                    next->prev = prev;
+                if (seg->header.first == blk) {
+                    seg->header.first = next;
+                }
+                if (seg->header.last == blk) {
+                    seg->header.last = prev;
+                }
+            } else {
+                ArenaHugeObjectHeader *neo = (void *)end;
+                ArenaHugeObjectHeader *prev = blk->prev;
+                ArenaHugeObjectHeader *next = blk->next;
+                if (prev)
+                    prev->next = neo;
+                if (next)
+                    next->prev = neo;
+                if (seg->header.first == blk) {
+                    seg->header.first = neo;
+                }
+                if (seg->header.last == blk) {
+                    seg->header.last = neo;
+                }
+                blk->cap -= end - (size_t)blk;
+                memcpy(neo, blk, ARN_HUGE_OBJ_HEADER_SZ);
+            }
+            continue;
+        }
+        break;
+    }
+
+    ArenaHugeObjectHeader *prev = seg->header.first, *next = seg->header.last;
+    if (prev == NULL) {
+        seg->header.first = (void *)beg;
+        seg->header.last = (void *)beg;
+        ARN_TRAP(ptr, (void *)(beg + ARN_HUGE_OBJ_HEADER_SZ));
+    }
+    if (beg < (size_t)prev) {
+        seg->header.first = (void *)beg;
+        prev->prev = (void *)beg;
+        ((ArenaHugeObjectHeader *)beg)->next = prev;
+        ARN_TRAP(ptr, (void *)(beg + ARN_HUGE_OBJ_HEADER_SZ));
+    }
+    if (beg > (size_t)next) {
+        seg->header.last = (void *)beg;
+        next->next = (void *)beg;
+        ((ArenaHugeObjectHeader *)beg)->prev = next;
+        ARN_TRAP(ptr, (void *)(beg + ARN_HUGE_OBJ_HEADER_SZ));
+    }
+    while ((size_t)prev < beg) {
+        prev = prev->next;
+    }
+    prev = prev->prev;
+    while ((size_t)next >= end) {
+        next = next->prev;
+    }
+    next = next->next;
+
+    prev->next = (void *)beg;
+    next->prev = (void *)beg;
+    ((ArenaHugeObjectHeader *)beg)->prev = prev;
+    ((ArenaHugeObjectHeader *)beg)->next = next;
+
+    ptr = (void *)(beg + ARN_HUGE_OBJ_HEADER_SZ);
+
+eocf:
+    if (ptr) {
+        blk = (void *)((size_t)ptr - ARN_HUGE_OBJ_HEADER_SZ);
+        blk->valid = 1;
+        blk->brother = seg->header.lasts[tid];
+        blk->cap = size;
+        seg->header.lasts[tid] = blk;
+    }
+    pthread_mutex_unlock(&seg->header.allock);
+
+    return ptr;
+}
+
+static inline void arena_free_huge_obj(int tid, void *ptr)
+{
+    ArenaHugeHeap *seg = ARN_HUGE_HEAP_ADDR;
+
+    ArenaHugeObjectHeader *target =
+        (void *)((size_t)ptr - ARN_HUGE_OBJ_HEADER_SZ);
+    ArenaHugeObjectHeader *younger = seg->header.lasts[tid];
+
+    if (younger == target) {
+        seg->header.lasts[tid] = younger->brother;
+        goto eocf;
+    }
+
+    while (younger && target != ARN_BROTHER_HUGE_OBJ(younger)) {
+        younger = ARN_BROTHER_HUGE_OBJ(younger);
+    }
+    if (!younger)
+        return;
+
+    younger->brother = target->brother;
+
+eocf:
+    pthread_mutex_lock(&seg->header.allock);
+    target->valid = 0;
+    pthread_mutex_unlock(&seg->header.allock);
 }
 
 static inline void arena_thread_on_exit(void *unused)
@@ -426,6 +682,7 @@ static inline void arena_delete_stack_frame(size_t frame)
 
     while (frame < ARN_THD_STK_MAXIMUM_LOC_POINTER_NUM) {
         ArenaPointer ptr = ARN_LOC_POINTER(frame);
+        ;
 
         if (ptr.escape_flags & ARN_ESC_FRM) {
             ARN_LOC_POINTER(prev_frame_end++) = ptr;
@@ -452,7 +709,7 @@ static inline void arena_format_normal_heap(void)
     ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_SZ, e,
                           "__arena_heap_unused__");
     ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_HEADER_SZ, e,
-                          "__arena_heap_header__");
+                          "__arena_normal_heap_header__");
 
     size_t blk = (size_t)normal + ARN_NORMAL_HEAP_HEADER_SZ;
 
@@ -645,7 +902,7 @@ void *arena_alloc(size_t size)
     if (size <= ARN_BLOCK_CAP) {
         res = arena_alloc_normal_object(ARN_TID, size);
     } else {
-        assert(0); // TODO: for huge objects
+        res = arena_alloc_huge_obj(ARN_TID, size);
     }
 
     if (res)
@@ -661,7 +918,7 @@ void arena_free(ArenaPointer ptr)
     if (arena_is_object_normal(ptr.addr)) {
         arena_free_normal_object(ptr.addr, ptr.size);
     } else {
-        assert(0); // TODO: for huge objects
+        arena_free_huge_obj(ARN_TID, ptr.addr);
     }
 }
 
