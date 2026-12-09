@@ -92,7 +92,7 @@ static inline ARN_ERRNO arena_name_memory_space(void *start, size_t length,
     (((size_t)1 << 12) -                                                       \
      1) // 4K - 1 (maximum number of arena threads, tid 0 reserved)
 
-#define ARN_MEMORY_SZ ((size_t)1 << 37) // 128G (Bytes)
+#define ARN_MEMORY_SZ ((size_t)1 << 38) // 256G (Bytes)
 
 #define ARN_STK_SZ ((size_t)1 << 34) // 16G (Bytes)
 
@@ -150,6 +150,13 @@ typedef struct
     uint8_t reserved[ARN_BLOCK_HEADER_SZ - sizeof(ArenaBlockHeader)];
     ArenaDataUnit data[ARN_BLOCK_DATA_UNIT_NUM];
 } ArenaBlock;
+
+#define ARN_HUGE_HEAP_SZ ((size_t)1 << 36) // 64G (Bytes)
+#define ARN_HUGE_HEAP_HEADER_SZ (ARN_BLOCK_SZ)
+#define ARN_HUGE_HEAP_CAP (ARN_HUGE_HEAP_SZ - ARN_HUGE_HEAP_HEADER_SZ)
+#define ARN_HUGE_HEAP_BLOCK_NUM (ARN_HUGE_HEAP_CAP / ARN_BLOCK_SZ)
+
+#define ARN_HUGE_OBJ_HEADER_SZ ((size_t)1 << 5) // 32 (Bytes)
 
 // ==== ARENA LAYOUT ====
 
@@ -255,6 +262,35 @@ static inline void arena_free_normal_blocks(int tid);
 
 // ==== ARENA HEAP NORMAL ====
 
+// ==== ARENA HEAP HUGE ====
+
+typedef struct
+{
+    void *prev;    // address of previous huge object's header
+    void *next;    // address of next huge object's header
+    void *brother; // header of current thread's previous huge object
+    uint64_t valid : 8;
+    uint64_t cap : 56;
+} ArenaHugeObjectHeader;
+
+typedef struct
+{
+    pthread_mutex_t allock;
+    ArenaHugeObjectHeader *first;
+    ArenaHugeObjectHeader *lasts[ARN_MAXIMUM_THD_NUM + 1];
+} ArenaHugeHeapHeader;
+
+typedef struct
+{
+    ArenaHugeHeapHeader header;
+    uint8_t reserved[ARN_HUGE_HEAP_HEADER_SZ - sizeof(ArenaHugeHeapHeader)];
+    uint8_t data[ARN_BLOCK_SZ * ARN_HUGE_HEAP_BLOCK_NUM];
+} ArenaHugeHeap;
+
+static inline void arena_format_huge_heap(void);
+
+// ==== ARENA HEAP HUGE ====
+
 void *arena_alloc(size_t size);
 void arena_free(ArenaPointer ptr);
 
@@ -354,6 +390,7 @@ static inline void arena_format_memory(void)
 
     arena_format_stack();
     arena_format_normal_heap();
+    arena_format_huge_heap();
 }
 
 static inline void arena_format_stack(void)
@@ -369,6 +406,24 @@ static inline void arena_format_stack(void)
         if (e)
             abort(); // the program cannot run at all
     }
+}
+
+static inline void arena_format_huge_heap(void)
+{
+    static_assert(ARN_HUGE_HEAP_SZ == sizeof(ArenaHugeHeap),
+                  "bad aligned huge heap");
+    size_t start = (size_t)arena_memory + ARN_STK_SZ + ARN_NORMAL_HEAP_SZ;
+
+    int e = 0;
+    ARN_NAME_MEMORY_SPACE((void *)start, ARN_HUGE_HEAP_SZ, e,
+                          "__arena_heap_unused__");
+    ARN_NAME_MEMORY_SPACE((void *)start, ARN_HUGE_HEAP_HEADER_SZ, e,
+                          "__arena_huge_heap_header__");
+    (void)e;
+
+    ArenaHugeHeapHeader *h = (void *)start;
+
+    pthread_mutex_init(&h->allock, NULL);
 }
 
 static inline void arena_thread_on_exit(void *unused)
@@ -452,7 +507,7 @@ static inline void arena_format_normal_heap(void)
     ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_SZ, e,
                           "__arena_heap_unused__");
     ARN_NAME_MEMORY_SPACE(normal, ARN_NORMAL_HEAP_HEADER_SZ, e,
-                          "__arena_heap_header__");
+                          "__arena_normal_heap_header__");
 
     size_t blk = (size_t)normal + ARN_NORMAL_HEAP_HEADER_SZ;
 
